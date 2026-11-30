@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <remote name="xiaomi-gale"
+          fetch="https://github.com/xiaomi-gale/" />
+
+  <remote name="lineage"
+          fetch="https://github.com/LineageOS/" />
+
+  <!-- Device & kernel prebuilts/module lists for Redmi 13C / POCO C65 (gale) -->
+  <project path="device/xiaomi/gale"
+           name="android_device_xiaomi_gale"
+           remote="xiaomi-gale"
+           revision="refs/heads/lineage-24.0" />
+
+  <project path="device/xiaomi/gale-kernels"
+           name="android_device_xiaomi_gale-kernels"
+           remote="xiaomi-gale"
+           revision="refs/heads/lineage-24.0" />
+
+  <project path="vendor/xiaomi/gale"
+           name="proprietary_vendor_xiaomi_gale"
+           remote="xiaomi-gale"
+           revision="refs/heads/lineage-24.0"
+           clone-depth="1" />
+
+  <!-- Hardware & MediaTek SEPolicy dependencies required by device/xiaomi/gale -->
+  <project path="hardware/xiaomi"
+           name="android_hardware_xiaomi"
+           remote="lineage"
+           revision="refs/heads/lineage-24.0" />
+
+  <project path="hardware/mediatek"
+           name="android_hardware_mediatek"
+           remote="lineage"
+           revision="refs/heads/lineage-24.0" />
+
+  <project path="device/mediatek/sepolicy_vndr"
+           name="android_device_mediatek_sepolicy_vndr"
+           remote="lineage"
+           revision="refs/heads/lineage-24.0" />
+</manifest>

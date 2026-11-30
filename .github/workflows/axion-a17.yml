@@ -1,0 +1,389 @@
+name: AxionOS A17 Builder (Crave self-hosted)
+
+permissions:
+  contents: write
+  actions: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      DEVICE_NAME:
+        description: "Device codename"
+        required: true
+        default: "gale"
+      PRODUCT_NAME:
+        description: "Product name"
+        required: true
+        default: "gale"
+      BUILD_TYPE:
+        description: "Build type"
+        required: true
+        default: "user"
+        type: choice
+        options:
+          - "user"
+          - "userdebug"
+          - "eng"
+      AXION_VARIANT:
+        description: "AxionOS GMS variant"
+        required: true
+        default: "va"
+        type: choice
+        options:
+          - "va"
+          - "pico"
+          - "core"
+          - "gms"
+      AXION_MAINTAINER:
+        description: "Maintainer name shown in About phone"
+        required: false
+        default: "mohamed4k-1"
+      LOCAL_MANIFEST:
+        description: "Local manifest (.xml raw URL or git repository URL)"
+        required: true
+        default: "https://raw.githubusercontent.com/mohamed4k-1/crave_aosp_builder/main/local_manifests/gale-a17.xml"
+      LOCAL_MANIFEST_BRANCH:
+        description: "Local manifest git branch (only used if LOCAL_MANIFEST is a git repo)"
+        required: false
+        default: "lineage-24.0"
+      BUILD_COMMAND:
+        description: "AxionOS build command"
+        required: true
+        default: "ax -br"
+      PREBUILT_KERNEL_URL:
+        description: "Optional direct URL to prebuilt kernel zip (sets SKIP_KERNEL_BUILD=true)"
+        required: false
+        default: ""
+      REMOVALS:
+        description: "Space-separated paths to remove before syncing"
+        required: false
+        default: ""
+      CLEAN_BUILD:
+        description: "Build with a clean Crave workspace?"
+        required: true
+        default: "no"
+        type: choice
+        options:
+          - "no"
+          - "yes"
+
+jobs:
+  Start-Runner:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up environment
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tmux
+
+      - name: Configure the 'crave' environment
+        run: |
+          echo "DCDEVSPACE status: ${DCDEVSPACE}"
+          if [[ $DCDEVSPACE == *1* ]]; then
+            echo 'No need to set up crave, we are already running in devspace!'
+          else
+            mkdir -p "${HOME}/bin/"
+            curl -s https://raw.githubusercontent.com/accupara/crave/master/get_crave.sh | bash -s --
+            mv "${PWD}/crave" "${HOME}/bin/"
+            sudo ln -sf "/home/${USER}/bin/crave" /usr/bin/crave
+            envsubst < "${PWD}/crave.conf.sample" >> "${PWD}/crave.conf"
+            rm -rf "${PWD}/crave.conf.sample"
+          fi
+        env:
+          CRAVE_USERNAME: ${{ secrets.CRAVE_USERNAME }}
+          CRAVE_TOKEN: ${{ secrets.CRAVE_TOKEN }}
+
+      - name: Run crave devspace
+        run: |
+          crave ${{ secrets.CRAVE_FLAGS }} devspace -- "echo 'Looking for runner...'
+            if [ -f actions-runner/run.sh ]; then
+              echo 'Runner found! Restarting it...'
+            else
+              echo 'Error! Runner not found!'
+              exit 1
+            fi
+
+            if tmux has-session -t ghactions; then
+              echo 'Runner is already Running'
+            else
+              tmux kill-session -t ghactions || true
+              tmux new-session -d -s ghactions
+              tmux send-keys -t ghactions './actions-runner/run.sh' Enter
+              echo 'Runner Started'
+            fi"
+
+  prepare:
+    name: Prepare for AxionOS A17 Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check-out repository
+        uses: actions/checkout@v4
+
+      - name: Check Credentials
+        run: |
+          if [[ -z "${{ secrets.CRAVE_TOKEN }}" || -z "${{ secrets.CRAVE_USERNAME }}" ]]; then
+            echo "Crave Credentials Not Configured! Exiting..."
+            exit 1
+          fi
+          bash scripts/env-checker.sh
+
+      - name: Set Project variables
+        id: proj-variables
+        run: |
+          PROJECTFOLDER="/crave-devspaces/Lineage23"
+          PROJECTID="99"
+
+          if [[ "${{ github.event.inputs.LOCAL_MANIFEST }}" =~ \.xml(/)?$ ]]; then
+            local_manifest_url="${{ github.event.inputs.LOCAL_MANIFEST }}"
+            local_manifest_url="${local_manifest_url%/}"
+            LOCAL_MANIFEST_CMD="mkdir -p .repo/local_manifests && rm -rf .repo/local_manifests/* && curl -fsSL -o .repo/local_manifests/local_manifest.xml ${local_manifest_url}"
+          else
+            LOCAL_MANIFEST_CMD="git clone ${{ github.event.inputs.LOCAL_MANIFEST }} --depth 1 -b ${{ github.event.inputs.LOCAL_MANIFEST_BRANCH }} .repo/local_manifests"
+          fi
+
+          echo "PROJECTFOLDER=$PROJECTFOLDER" >> "$GITHUB_OUTPUT"
+          echo "PROJECTID=$PROJECTID" >> "$GITHUB_OUTPUT"
+          echo "LOCAL_MANIFEST_CMD=$LOCAL_MANIFEST_CMD" >> "$GITHUB_OUTPUT"
+
+          echo "::group::AxionOS A17 Build Configuration"
+          echo "Device: ${{ github.event.inputs.DEVICE_NAME }}"
+          echo "Product: ${{ github.event.inputs.PRODUCT_NAME }}"
+          echo "Target: axion ${{ github.event.inputs.PRODUCT_NAME }} ${{ github.event.inputs.BUILD_TYPE }} ${{ github.event.inputs.AXION_VARIANT }}"
+          echo "Build command: ${{ github.event.inputs.BUILD_COMMAND }}"
+          echo "Clean build: ${{ github.event.inputs.CLEAN_BUILD }}"
+          echo "::endgroup::"
+
+          if [[ -z "${{ secrets.DISPLAY_FALSE }}" ]]; then
+            bash -c "$LOCAL_MANIFEST_CMD"
+            cat .repo/local_manifests/*.xml
+          else
+            echo "Displaying is disabled through secrets."
+          fi
+
+    outputs:
+      PROJECTFOLDER: ${{ steps.proj-variables.outputs.PROJECTFOLDER }}
+      PROJECTID: ${{ steps.proj-variables.outputs.PROJECTID }}
+      LOCAL_MANIFEST_CMD: ${{ steps.proj-variables.outputs.LOCAL_MANIFEST_CMD }}
+
+  test:
+    name: Test Local Manifests
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up repo
+        run: |
+          if ! command -v repo >/dev/null 2>&1; then
+            mkdir -p ~/bin
+            curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o ~/bin/repo
+            chmod a+x ~/bin/repo
+            sudo ln -sf "/home/$(whoami)/bin/repo" /usr/bin/repo
+          fi
+
+      - name: Set up git identity
+        run: |
+          git config --global user.name "${{ github.actor }}"
+          git config --global user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
+
+      - name: Test Local Manifests against AxionOS A17
+        run: |
+          rm -rf tester
+          mkdir tester
+          cd tester
+          repo init -u https://github.com/AxionAOSP/android.git -b lineage-24.0 --git-lfs --depth=1
+          bash -c "${{ needs.prepare.outputs.LOCAL_MANIFEST_CMD }}"
+          timeout 1m repo sync --force-sync || { exit_code=$?; [ $exit_code -eq 124 ] || exit $exit_code; }
+          du -csh .
+          rm -rf .repo
+        timeout-minutes: 10
+
+    outputs:
+      PROJECTFOLDER: ${{ needs.prepare.outputs.PROJECTFOLDER }}
+      PROJECTID: ${{ needs.prepare.outputs.PROJECTID }}
+      LOCAL_MANIFEST_CMD: ${{ needs.prepare.outputs.LOCAL_MANIFEST_CMD }}
+
+  build:
+    timeout-minutes: 1440
+    name: Build AxionOS A17 using foss.crave.io
+    needs: test
+    runs-on: self-hosted
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: ${{ github.repository_owner }}
+
+    steps:
+      - name: Set Repo Project
+        run: |
+          echo "PROJECTFOLDER=${{ needs.test.outputs.PROJECTFOLDER }}" >> "$GITHUB_ENV"
+          echo "PROJECTID=${{ needs.test.outputs.PROJECTID }}" >> "$GITHUB_ENV"
+          echo "LOCAL_MANIFEST_CMD=${{ needs.test.outputs.LOCAL_MANIFEST_CMD }}" >> "$GITHUB_ENV"
+
+      - name: Telegram Notification (Started)
+        continue-on-error: true
+        run: |
+          curl -s -X POST \
+            "https://api.telegram.org/bot${botToken}/sendMessage" \
+            -d chat_id="$chatId" \
+            -d text="Crave Project: AxionOS A17 (lineage-24.0)%0ACrave ProjectID: $PROJECTID%0ATarget: ${{ github.event.inputs.DEVICE_NAME }} (${{ github.event.inputs.BUILD_TYPE }} / ${{ github.event.inputs.AXION_VARIANT }})%0ACheck Progress: https://github.com/$(echo "${{ github.repository }}" | sed 's@_@\\_@g')/actions/runs/${{ github.run_id }}" \
+            -d parse_mode="Markdown"
+        env:
+          chatId: ${{ secrets.TELEGRAM_TO }}
+          botToken: ${{ secrets.TELEGRAM_TOKEN }}
+
+      - name: Cleanup runner workspace
+        run: rm -rf *
+
+      - name: Check for broken .bashrc
+        continue-on-error: true
+        run: |
+          (
+            set +e
+            output=$(source ~/.bashrc 2>&1)
+            status=$?
+            echo "$output"
+            if [[ $status -ne 0 ]] || echo "$output" | grep -q "cannot execute"; then
+              echo "You have a broken .bashrc, please contact a Crave.io Administrator"
+              exit 1
+            fi
+          )
+
+      - name: Create Crave Project Folder
+        run: |
+          echo "DCDEVSPACE status: ${DCDEVSPACE}"
+          if [[ $DCDEVSPACE != *1* ]]; then
+            mkdir -p devspace
+            sudo mkdir -p /crave-devspaces
+            sudo ln -sf "${PWD}/devspace" /crave-devspaces
+            sudo chmod 777 /crave-devspaces
+          fi
+
+          if grep -q "$PROJECTFOLDER" <(crave clone list --json | jq -r '.clones[]."Cloned At"') || [[ "${DCDEVSPACE}" == "1" ]]; then
+            crave clone destroy -y "$PROJECTFOLDER" || echo "Error removing $PROJECTFOLDER"
+          fi
+
+          if [[ $DCDEVSPACE == *1* ]]; then
+            crave clone create --projectID "$PROJECTID" "$PROJECTFOLDER" || echo "Crave clone create failed!"
+          else
+            mkdir -p "$PROJECTFOLDER"
+          fi
+
+      - name: Check-out repository
+        uses: actions/checkout@v4
+
+      - name: Set-up git identity
+        run: |
+          git config --global user.name "${{ github.actor }}"
+          git config --global user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
+
+      - name: Configure crave environment
+        run: |
+          mkdir -p "$PROJECTFOLDER/.repo/manifests"
+          if [[ $DCDEVSPACE == *1* ]]; then
+            echo 'Already running in devspace!'
+          else
+            curl -s https://raw.githubusercontent.com/accupara/crave/master/get_crave.sh | bash -s --
+            mv "${PWD}/crave" "${HOME}/bin/"
+            sudo ln -sf "/home/${USER}/bin/crave" /usr/bin/crave
+            envsubst < "${PWD}/crave.conf.sample" >> "${PWD}/crave.conf"
+            rm -rf "${PWD}/crave.conf.sample"
+            cp crave.conf "$PROJECTFOLDER"
+          fi
+
+          if [[ -z "${{ secrets.CUSTOM_YAML }}" ]]; then
+            cp configs/crave/crave.yaml.aosp "$PROJECTFOLDER/.repo/manifests/crave.yaml"
+          else
+            echo "${{ secrets.CUSTOM_YAML }}" > "$PROJECTFOLDER/.repo/manifests/crave.yaml"
+          fi
+        env:
+          CRAVE_USERNAME: ${{ secrets.CRAVE_USERNAME }}
+          CRAVE_TOKEN: ${{ secrets.CRAVE_TOKEN }}
+
+      - name: Start compilation through crave
+        run: |
+          SCRIPT_B64="$(base64 -w0 scripts/crave-axion-a17-build.sh)"
+          LOCAL_MANIFEST_B64="$(printf '%s' "$LOCAL_MANIFEST_CMD" | base64 -w0)"
+          cd "$PROJECTFOLDER"
+
+          jq '.projects = []' ~/crave.conf > tmp && mv tmp ~/crave.conf
+
+          CLEAN=""
+          if [ "${{ github.event.inputs.CLEAN_BUILD }}" == "yes" ]; then
+            CLEAN="--clean"
+          fi
+
+          PAID=""
+          if [[ -n "${{ secrets.PAID }}" ]]; then
+            PAID="--platform aosp-silver"
+          fi
+
+          crave ${{ secrets.CRAVE_FLAGS }} run --no-patch ${PAID} ${CLEAN} -- "export DEVICE_NAME='${{ github.event.inputs.DEVICE_NAME }}' PRODUCT_NAME='${{ github.event.inputs.PRODUCT_NAME }}' BUILD_TYPE='${{ github.event.inputs.BUILD_TYPE }}' AXION_VARIANT='${{ github.event.inputs.AXION_VARIANT }}' AXION_MAINTAINER='${{ github.event.inputs.AXION_MAINTAINER }}' BUILD_COMMAND='${{ github.event.inputs.BUILD_COMMAND }}' PREBUILT_KERNEL_URL='${{ github.event.inputs.PREBUILT_KERNEL_URL }}' REMOVALS='${{ github.event.inputs.REMOVALS }}' BUILD_USERNAME='${{ github.actor }}' LOCAL_MANIFEST_B64='$LOCAL_MANIFEST_B64'; echo '$SCRIPT_B64' | base64 -d | bash"
+        timeout-minutes: 1440
+
+      - name: Execute if cancelled
+        if: ${{ cancelled() }}
+        run: |
+          cd "$PROJECTFOLDER"
+          crave stop --all
+
+      - name: Upload build artifact(s)
+        if: ${{ success() }}
+        continue-on-error: true
+        run: |
+          cd "$PROJECTFOLDER"
+          echo "${{ github.token }}" > token.txt
+          crave push token.txt -d "$(crave ssh -- pwd | grep -v Select | sed -s 's/\r//g')/"
+          crave ssh -- "export GH_UPLOAD_LIMIT='${{ secrets.GH_UPLOAD_LIMIT }}'; bash /opt/crave/github-actions/upload.sh '${{ github.run_id }}' '${{ github.event.inputs.DEVICE_NAME }}' '${{ github.repository }}' '${{ github.event.inputs.PRODUCT_NAME }}-${{ github.run_id }}' '${{ secrets.EXTRA_FILES }}'"
+
+      - name: Telegram Notification (Success)
+        if: ${{ success() }}
+        continue-on-error: true
+        run: |
+          curl -s -X POST \
+            "https://api.telegram.org/bot${botToken}/sendMessage" \
+            -d chat_id="$chatId" \
+            -d text="Crave Project: AxionOS A17%0ABuild for ${{ github.event.inputs.DEVICE_NAME }} has Succeeded!%0ADownload: https://github.com/$(echo "${{ github.repository }}" | sed 's@_@\\_@g')/releases/tag/${{ github.run_id }}" \
+            -d parse_mode="Markdown"
+        env:
+          chatId: ${{ secrets.TELEGRAM_TO }}
+          botToken: ${{ secrets.TELEGRAM_TOKEN }}
+
+      - name: Telegram Notification (Fail/Cancel)
+        if: ${{ cancelled() || failure() }}
+        continue-on-error: true
+        run: |
+          curl -s -X POST \
+            "https://api.telegram.org/bot${botToken}/sendMessage" \
+            -d chat_id="$chatId" \
+            -d text="Crave Project: AxionOS A17%0ABuild for ${{ github.event.inputs.DEVICE_NAME }} (${{ job.status }})%0ALogs: https://github.com/$(echo "${{ github.repository }}" | sed 's@_@\\_@g')/actions/runs/${{ github.run_id }}" \
+            -d parse_mode="Markdown"
+        env:
+          chatId: ${{ secrets.TELEGRAM_TO }}
+          botToken: ${{ secrets.TELEGRAM_TOKEN }}
+
+      - name: Display error.log
+        if: ${{ failure() }}
+        run: |
+          cd "$PROJECTFOLDER"
+          crave ssh -- sleep 1
+          crave pull out/error.log
+          echo "Displaying out/error.log"
+          cat out/error.log
+
+      - name: Upload Using telegram-upload
+        if: ${{ success() }}
+        run: |
+          cd "$PROJECTFOLDER"
+          crave ssh -- "export TG_UPLOAD_LIMIT='${{ secrets.TG_UPLOAD_LIMIT }}'; bash /opt/crave/telegram/upload.sh '${{ github.event.inputs.DEVICE_NAME }}' '${{ secrets.EXTRA_FILES }}'"
+        continue-on-error: true
+
+      - name: Destroy Crave Clone
+        if: ${{ always() }}
+        run: |
+          if grep -q "$PROJECTFOLDER" <(crave clone list --json | jq -r '.clones[]."Cloned At"') || [[ "${DCDEVSPACE}" == "1" ]]; then
+            crave clone destroy -y "$PROJECTFOLDER" || echo "Error removing $PROJECTFOLDER"
+          fi
